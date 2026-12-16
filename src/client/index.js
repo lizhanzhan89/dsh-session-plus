@@ -347,7 +347,7 @@ function computeSig() {
   }
   for (const sid of Object.keys(summaries)) {
     const s = summaries[sid] || {}
-    sig += '|' + sid + ':' + (s.displayTitle || s.title || '') + ':' + (s.running ? 'R' : s.completed ? 'C' : '-') + ':' + (s.origin || '') + ':' + (archivedIds.has(sid) ? 'A' : '')
+    sig += '|' + sid + ':' + (s.blank ? 'B' : '') + ':' + (s.displayTitle || s.title || '') + ':' + (s.running ? 'R' : s.completed ? 'C' : '-') + ':' + (s.origin || '') + ':' + (archivedIds.has(sid) ? 'A' : '')
   }
   return sig
 }
@@ -372,13 +372,16 @@ function visibleSessions(g) {
 }
 
 // 未分组：所有尚未被任何用户分组收编的会话，保持原生单列表顺序。
-// 空白草稿会话（尚未输入内容）仍交给原生行渲染，保证「新对话」入口可用。
+// 空白草稿会话（刚新建、还没输入内容）不进这里——原生会把非当前 blank 会话从单列表过滤掉
+// （sessionVisible: `session.blank && session.id !== current` → false）。插件若仍渲染它，
+// 切换工作空间后就会多出一条空会话。过滤掉 blank 会话即可与原生行为对齐。
 function defaultSessions() {
   const out = []
   for (const sid of allIds) {
     if (!isUsable(sid)) continue
     if (state.memberships[sid]) continue
-    if (summaries[sid]?.blank) continue
+    const s = summaries[sid]
+    if (s && s.blank) continue
     out.push(sid)
   }
   return out
@@ -573,13 +576,12 @@ function groupPickItems(onPick, includeNew = true) {
 
 // ---------- 动作 ----------
 function openSessionMenu(x, y, sid) {
-  const s = summaries[sid]
   const inGroup = !!state.memberships[sid]
   const items = [
     { icon: '🏷️', label: '重命名', action: () => renameSessionInteractive(sid) },
   ]
   // 分组相关项仅在「单列表」分组方式下提供；按工作区模式保持原生行为
-  if (isFlat && !s?.blank) {
+  if (isFlat) {
     items.push({ icon: '📁', label: '移动到分组…', submenu: groupPickItems((gid) => moveSessions([sid], gid)) })
     if (inGroup) items.push({ icon: '📥', label: '移回未分组', action: () => moveSessions([sid], null) })
   }
@@ -984,23 +986,19 @@ function injectNativeMenuItems(menuRoot) {
   pendingRowMenu = null
   if (pm.sid) {
     const sid = pm.sid
-    const s = summaries[sid]
     const items = []
     // 分组项仅在「单列表」分组方式下注入；按工作区模式只保留删除会话
+    // 新建的空白会话同样可归组（不再 blocked 掉）
     if (isFlat) {
-      if (s?.blank) {
-        items.push(makeItem('✏️', '空白会话不能归组，先保存内容', null, true))
-      } else {
-        const inGroup = !!state.memberships[sid]
-        items.push(makeItem('📁', '移动到分组…', () => {
-          const r = pm.rect || (pm.at ? { left: pm.at.x, bottom: pm.at.y + 6 } : null)
-          dismissNativeMenus(() => {
-            if (r) showMenu(r.left, r.bottom + 6, groupPickItems((gid) => moveSessions([sid], gid)))
-          })
-        }))
-        if (inGroup) {
-          items.push(makeItem('📥', '移回未分组', () => { dismissNativeMenus(); moveSessions([sid], null) }))
-        }
+      const inGroup = !!state.memberships[sid]
+      items.push(makeItem('📁', '移动到分组…', () => {
+        const r = pm.rect || (pm.at ? { left: pm.at.x, bottom: pm.at.y + 6 } : null)
+        dismissNativeMenus(() => {
+          if (r) showMenu(r.left, r.bottom + 6, groupPickItems((gid) => moveSessions([sid], gid)))
+        })
+      }))
+      if (inGroup) {
+        items.push(makeItem('📥', '移回未分组', () => { dismissNativeMenus(); moveSessions([sid], null) }))
       }
     }
     items.push(makeItem('🗑️', '删除会话…', () => { dismissNativeMenus(); openDeleteConfirm(sid) }, false))

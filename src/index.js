@@ -62,7 +62,20 @@ export function apply(ctx, config) {
       const raw = await fs.readFile(stateFile, 'utf8')
       const parsed = JSON.parse(raw)
       if (parsed && typeof parsed === 'object' && Array.isArray(parsed.groups) && parsed.groups.every((g) => g && typeof g.id === 'string')) {
-        return { version: typeof parsed.version === 'number' ? parsed.version : 0, groups: parsed.groups, memberships: parsed.memberships || {} }
+        const memberships = parsed.memberships || {}
+        // 自愈：清理历史遗留的「sessionOrder 有记录但无 membership」孤儿项
+        // （旧版 sessions.move 移回未分组只删 memberships，导致分组与未分组双显示）。
+        let healed = false
+        for (const g of parsed.groups) {
+          if (!Array.isArray(g.sessionOrder)) { g.sessionOrder = []; continue }
+          const kept = g.sessionOrder.filter((s) => memberships[s] === g.id)
+          if (kept.length !== g.sessionOrder.length) {
+            g.sessionOrder = kept
+            g.updatedAt = new Date().toISOString()
+            healed = true
+          }
+        }
+        return { version: typeof parsed.version === 'number' ? parsed.version : 0, groups: parsed.groups, memberships, healed }
       }
     } catch { /* first run */ }
     return { version: 0, groups: [], memberships: {} }
@@ -165,6 +178,14 @@ export function apply(ctx, config) {
         for (const sid of sids) memberships[sid] = op.groupId
       } else {
         for (const sid of sids) delete memberships[sid]
+        // 移回未分组：把 sid 从所有分组的 sessionOrder 中清除，避免「分组+未分组双显示」。
+        // 之前只删 memberships，残留的 sessionOrder 让分组仍渲染它。
+        for (const g of groups) {
+          if (g.sessionOrder.some((s) => sids.includes(s))) {
+            g.sessionOrder = g.sessionOrder.filter((s) => !sids.includes(s))
+            g.updatedAt = new Date().toISOString()
+          }
+        }
       }
       return
     }
@@ -253,7 +274,15 @@ export function apply(ctx, config) {
       }
       steps.push('state')
       const st = await loadState()
-      if (st.memberships[sessionId] !== undefined) {
+      let dirty = st.memberships[sessionId] !== undefined
+      for (const g of st.groups) {
+        if (Array.isArray(g.sessionOrder) && g.sessionOrder.includes(sessionId)) {
+          g.sessionOrder = g.sessionOrder.filter((s) => s !== sessionId)
+          g.updatedAt = new Date().toISOString()
+          dirty = true
+        }
+      }
+      if (dirty) {
         delete st.memberships[sessionId]
         st.version += 1
         await saveState(st)
@@ -300,7 +329,16 @@ code{background:#f0f0f0;padding:1px 5px;border-radius:4px}</style>
     try {
       const url = new URL(req.url || '/', 'http://internal')
       const p = url.pathname
-      if (req.method === 'GET' && p.endsWith('/state')) return json(res, 200, await loadState())
+      if (req.method === 'GET' && p.endsWith('/state')) {
+        const st = await loadState()
+        // 自愈发现脏数据时立即落盘，避免每次加载都重复计算
+        if (st.healed) {
+          const clean = { version: st.version, groups: st.groups, memberships: st.memberships }
+          await saveState(clean).catch(() => {})
+          return json(res, 200, clean)
+        }
+        return json(res, 200, st)
+      }
       if (req.method === 'GET' && p.endsWith('/health')) return json(res, 200, { ok: true, plugin: PLUGIN })
       if (req.method === 'GET' && p.endsWith('/status')) return html(res, statusHtml())
       if (req.method === 'POST' && p.endsWith('/op')) {
